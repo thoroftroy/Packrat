@@ -112,7 +112,7 @@ fun PackratApp() {
             Panel(title = "Archives") {
                 var rm by remember { mutableIntStateOf(pk.getInt("recentMax", 12)) }
                 Column(Modifier.padding(16.dp, 10.dp)) { Text("Remember recent archives", style = MaterialTheme.typography.labelLarge)
-                    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) { listOf(0 to "None", 6 to "6", 12 to "12", 30 to "30").forEach { (v, n) -> Chip(n, rm == v, { rm = v; pk.edit().putInt("recentMax", v).apply(); if (v == 0) pk.edit().remove("recent").apply() }) } } }
+                    Row(Modifier.scrollRow(), horizontalArrangement = Arrangement.spacedBy(8.dp)) { listOf(0 to "None", 6 to "6", 12 to "12", 30 to "30").forEach { (v, n) -> Chip(n, rm == v, { rm = v; pk.edit().putInt("recentMax", v).apply(); if (v == 0) pk.edit().remove("recent").apply() }) } } }
                 PanelDivider()
                 var sb by remember { mutableIntStateOf(pk.getInt("sortBy", 0)) }
                 Column(Modifier.padding(16.dp, 10.dp)) { Text("Sort files inside an archive by", style = MaterialTheme.typography.labelLarge)
@@ -123,7 +123,7 @@ fun PackratApp() {
                 PanelDivider()
                 var dl by remember { mutableIntStateOf(pk.getInt("defLevel", 1)) }
                 Column(Modifier.padding(16.dp, 10.dp)) { Text("New archives start with", style = MaterialTheme.typography.labelLarge)
-                    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) { listOf("None", "Fastest", "Normal", "Smallest").forEachIndexed { i, n -> Chip(n, dl == i, { dl = i; pk.edit().putInt("defLevel", i).apply() }) } } }
+                    Row(Modifier.scrollRow(), horizontalArrangement = Arrangement.spacedBy(8.dp)) { listOf("None", "Fastest", "Normal", "Smallest").forEachIndexed { i, n -> Chip(n, dl == i, { dl = i; pk.edit().putInt("defLevel", i).apply() }) } } }
             }
         }) {
             toast.value = LocalToast.current
@@ -280,7 +280,7 @@ private fun ArchiveScreen(a: Opened, onClose: () -> Unit) {
     ) {
         toastRef.value = LocalToast.current
         Column(Modifier.fillMaxSize()) {
-            if (dir.isNotEmpty()) Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            if (dir.isNotEmpty()) Row(Modifier.fillMaxWidth().scrollRow().padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 val parts = listOf("") + dir.split('/').runningReduce { acc, s -> "$acc/$s" }
                 parts.forEachIndexed { i, path ->
                     if (i > 0) Icon(WonderIcons.ChevronRight, null, tint = p.secondaryText, modifier = Modifier.size(18.dp))
