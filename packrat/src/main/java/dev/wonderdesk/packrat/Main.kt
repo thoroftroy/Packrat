@@ -156,7 +156,7 @@ private fun Home(onOpen: () -> Unit, onCreate: () -> Unit, onRecent: (Recent) ->
                     ?: context.launchSafely(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/thoroftroy/Wayfinder/releases"))) {}
             })
         }
-        Text("Supports ZIP, JAR, APK, TAR, TAR.GZ and GZ. Extraction blocks unsafe paths and stops at 50,000 entries or 8 GB.", style = MaterialTheme.typography.bodySmall, color = p.secondaryText)
+        Text("Supports ZIP, JAR, APK, TAR, TAR.GZ and GZ. Extraction blocks unsafe paths, never fills the phone, stops on archives that expand suspiciously, and only replaces an existing file once the new one is complete.", style = MaterialTheme.typography.bodySmall, color = p.secondaryText)
     }
 }
 
@@ -230,8 +230,15 @@ private fun ArchiveScreen(a: Opened, onClose: () -> Unit) {
                 runCatching {
                     val root = DocumentFile.fromTreeUri(context, tree)!!
                     val folderName = a.name.substringBeforeLast(".tar").substringBeforeLast('.')
+                    val existed = only != null || root.findFile(folderName)?.isDirectory == true
                     val target = if (only == null) (root.findFile(folderName)?.takeIf { it.isDirectory } ?: root.createDirectory(folderName) ?: root) else root
-                    Archives.extract(context, a.uri, a.format, a.name, target, only) { n, path -> scope.launch { progress = "Extracting $n · ${path.substringAfterLast('/')}"; outCount = n } } to tree
+                    try {
+                        Archives.extract(context, a.uri, a.format, a.name, target, only) { n, path -> scope.launch { progress = "Extracting $n · ${path.substringAfterLast('/')}"; outCount = n } } to tree
+                    } catch (t: Throwable) {
+                        // Don't leave behind an empty folder made just for this extract.
+                        if (!existed && target != root && target.listFiles().isEmpty()) target.delete()
+                        throw t
+                    }
                 }
             }
             progress = null; selected = emptySet()

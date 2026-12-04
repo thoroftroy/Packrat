@@ -22,8 +22,12 @@ class ArchiveError(msg: String) : Exception(msg)
 /** The archive is encrypted and the password is missing or wrong. */
 class PasswordNeeded(val wrong: Boolean) : Exception(if (wrong) "That password didn't work" else "This archive needs a password")
 
-const val MAX_ENTRIES = 50_000
-const val MAX_TOTAL = 8L * 1024 * 1024 * 1024
+/** Most entries Packrat will list (the list is held in memory). */
+const val MAX_ENTRIES = 500_000
+/** Keep this much free on the destination while extracting, so the phone never fills up completely. */
+const val KEEP_FREE = 512L * 1024 * 1024
+/** A file whose contents are more than this many times bigger than its compressed size, and over 1 GB, looks like a "zip bomb". */
+const val MAX_RATIO = 1_000L
 
 object Archives {
     /** Password for the archive being opened (asked for when needed). */
@@ -48,11 +52,9 @@ object Archives {
     /** Streams every entry; [onEntry] may read the current entry's data from the given stream. */
     fun walk(input: InputStream, format: Format, gzName: String = "file", onEntry: (Entry, InputStream) -> Unit) {
         var count = 0
-        var total = 0L
+        // No limit on total size: listing and testing write nothing, and extracting checks free space as it goes.
         fun check(e: Entry) {
             if (++count > MAX_ENTRIES) throw ArchiveError("This archive has more than ${"%,d".format(MAX_ENTRIES)} entries")
-            total += e.size
-            if (total > MAX_TOTAL) throw ArchiveError("This archive expands to more than 8 GB")
             if (e.path.startsWith("/") || e.path.split('/').any { it == ".." }) throw ArchiveError("Blocked an unsafe path: ${e.path}")
         }
         when (format) {
@@ -107,7 +109,9 @@ object Archives {
             if (!readFully(input, header)) break
             if (header.all { it == 0.toByte() }) break
             fun str(off: Int, len: Int) = String(header, off, len, Charsets.UTF_8).substringBefore('\u0000').trim()
-            val size = str(124, 12).trim().toLongOrNull(8) ?: 0L
+            // Sizes over 8 GB are stored in binary ("base-256", first byte has its top bit set) instead of octal text.
+            val size = if (header[124].toInt() and 0x80 != 0) (125 until 136).fold((header[124].toLong() and 0x7f)) { acc, i -> (acc shl 8) or (header[i].toLong() and 0xff) }
+                else str(124, 12).trim().toLongOrNull(8) ?: 0L
             val type = header[156].toInt().toChar()
             val prefix = str(345, 155)
             var name = longName ?: (if (prefix.isNotEmpty()) "$prefix/" else "") + str(0, 100)
@@ -164,18 +168,85 @@ object Archives {
             dirs[path] = d; return d
         }
         var count = 0
+        val buf = ByteArray(128 * 1024)
         context.contentResolver.openInputStream(uri)!!.use { input ->
             walk(input, format, name) { e, s ->
                 if (only != null && only.none { e.path == it || e.path.startsWith(it.trimEnd('/') + "/") }) return@walk
                 if (e.dir) { folder(e.path.trimEnd('/')); return@walk }
                 val parent = folder(e.parent)
-                parent.findFile(e.name)?.delete()
-                val f = parent.createFile("application/octet-stream", e.name) ?: throw ArchiveError("Couldn't create ${e.name}")
-                context.contentResolver.openOutputStream(f.uri)!!.use { s.copyTo(it, 128 * 1024) }
+                if (e.size > 0) needSpace(dest, e.size, e.name)
+                // Written under a temporary name first: a file already there is only replaced once the new one is complete,
+                // so a failure, a cancel or a full phone never leaves you with neither.
+                val partName = e.name + ".packrat-part"
+                parent.findFile(partName)?.delete()
+                val part = parent.createFile("application/octet-stream", partName) ?: throw ArchiveError("Couldn't create ${e.name}")
+                try {
+                    var written = 0L; var sinceCheck = 0L
+                    context.contentResolver.openOutputStream(part.uri)!!.use { out ->
+                        while (true) {
+                            val n = s.read(buf); if (n < 0) break
+                            out.write(buf, 0, n); written += n; sinceCheck += n
+                            // An entry far bigger than it says, or than a sane compression ratio allows, is a "zip bomb": stop.
+                            if (e.size >= 0 && written > e.size + 1024 * 1024) throw ArchiveError("${e.name} is bigger than the archive says it is. Stopped, as it may be a damaged or harmful archive")
+                            if (e.compressed > 0 && written > 1L shl 30 && written / e.compressed > MAX_RATIO) throw ArchiveError("${e.name} expands far more than any normal file. Stopped, as it may be a harmful archive")
+                            if (sinceCheck > 64L * 1024 * 1024) { sinceCheck = 0; needSpace(dest, 0, e.name) }
+                        }
+                    }
+                    putInPlace(context, parent, part, e.name)
+                } catch (t: Throwable) {
+                    runCatching { part.delete() }
+                    throw t
+                }
                 count++; onProgress(count, e.path)
             }
         }
         return count
+    }
+
+    /** Free space where the files go (the phone's shared storage for picked folders). */
+    private fun freeBytes(dest: DocumentFile): Long = runCatching {
+        val path = dest.uri.path.orEmpty()
+        val dir = if (path.contains("/tree/") && !path.contains("primary:")) null else android.os.Environment.getExternalStorageDirectory()
+        dir?.let { android.os.StatFs(it.path).availableBytes } ?: Long.MAX_VALUE
+    }.getOrDefault(Long.MAX_VALUE)
+
+    private fun needSpace(dest: DocumentFile, more: Long, name: String) {
+        val free = freeBytes(dest)
+        if (free - more < KEEP_FREE) throw ArchiveError("Not enough space for $name: ${human(free)} free, it needs ${human(more)} and Packrat keeps ${human(KEEP_FREE)} spare")
+    }
+
+    private fun human(b: Long): String = when {
+        b >= 1L shl 30 -> "%.1f GB".format(b / 1073741824.0)
+        b >= 1L shl 20 -> "%.0f MB".format(b / 1048576.0)
+        else -> "%d KB".format(b / 1024)
+    }
+
+    /** Moves a finished temporary file over [name]. The old file is moved aside first and only deleted once the new one is in place. */
+    private fun putInPlace(context: Context, parent: DocumentFile, part: DocumentFile, name: String) {
+        val old = parent.findFile(name)
+        if (old == null) {
+            if (part.renameTo(name)) return
+            copyInto(context, parent, part, name); return
+        }
+        val asideName = "$name.packrat-old"
+        parent.findFile(asideName)?.delete()
+        if (old.renameTo(asideName)) {
+            if (part.renameTo(name)) { old.delete(); return }
+            // Could not move the new file in: put the old one back as it was.
+            old.renameTo(name)
+            throw ArchiveError("Couldn't replace $name, so the existing file was kept")
+        }
+        // This folder can't rename files: the new copy is complete, so only now replace the old one.
+        old.delete()
+        copyInto(context, parent, part, name)
+    }
+
+    private fun copyInto(context: Context, parent: DocumentFile, part: DocumentFile, name: String) {
+        val f = parent.createFile("application/octet-stream", name) ?: throw ArchiveError("Couldn't create $name")
+        try {
+            context.contentResolver.openInputStream(part.uri)!!.use { i -> context.contentResolver.openOutputStream(f.uri)!!.use { o -> i.copyTo(o, 128 * 1024) } }
+        } catch (t: Throwable) { f.delete(); throw t }
+        part.delete()
     }
 
     /** Copies one entry to [out]. */

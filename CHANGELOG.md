@@ -1,5 +1,11 @@
 # Packrat changelog
 
+## v0.7.5
+
+- Archives bigger than 8 GB now open, test and extract. Instead of a size limit, Packrat checks there is room on the phone before and during extracting (and keeps 512 MB spare), and stops if a file expands far more than any real file would
+- Extracting over a file that is already there is now safe: the new file is written under a temporary name first and only replaces the old one once it is complete, so a failure or a full phone never leaves you with neither
+- A failed extract no longer leaves an empty folder behind
+
 ## v0.7.4
 
 - Fixed the thin bright horizontal lines across the moving background: the strips of light were drawn overlapping by a pixel, so every strip edge showed. They now meet exactly and fade smoothly
