@@ -159,12 +159,18 @@ object Archives {
     fun extract(context: Context, uri: Uri, format: Format, name: String, dest: DocumentFile, only: Set<String>?, onProgress: (Int, String) -> Unit): Int {
         val dirs = HashMap<String, DocumentFile>()
         dirs[""] = dest
+        // What is in each folder, read once. Asking the folder again for every file (findFile lists it all) made
+        // big archives crawl: 5,000 files took half an hour.
+        val listings = HashMap<String, HashMap<String, DocumentFile>>()
+        fun names(d: DocumentFile) = listings.getOrPut(d.uri.toString()) { HashMap<String, DocumentFile>().also { m -> d.listFiles().forEach { f -> f.name?.let { m[it] = f } } } }
         fun folder(path: String): DocumentFile {
             if (path.isEmpty()) return dest
             dirs[path]?.let { return it }
             val parent = folder(path.substringBeforeLast('/', ""))
             val n = path.substringAfterLast('/')
-            val d = parent.findFile(n)?.takeIf { it.isDirectory } ?: parent.createDirectory(n) ?: throw ArchiveError("Couldn't create folder $n")
+            val inParent = names(parent)
+            val d = inParent[n]?.takeIf { it.isDirectory }
+                ?: (parent.createDirectory(n)?.also { made -> inParent[n] = made; listings[made.uri.toString()] = HashMap() } ?: throw ArchiveError("Couldn't create folder $n"))
             dirs[path] = d; return d
         }
         var count = 0
@@ -178,7 +184,8 @@ object Archives {
                 // Written under a temporary name first: a file already there is only replaced once the new one is complete,
                 // so a failure, a cancel or a full phone never leaves you with neither.
                 val partName = e.name + ".packrat-part"
-                parent.findFile(partName)?.delete()
+                val inParent = names(parent)
+                inParent.remove(partName)?.delete()
                 val part = parent.createFile("application/octet-stream", partName) ?: throw ArchiveError("Couldn't create ${e.name}")
                 try {
                     var written = 0L; var sinceCheck = 0L
@@ -192,7 +199,7 @@ object Archives {
                             if (sinceCheck > 64L * 1024 * 1024) { sinceCheck = 0; needSpace(dest, 0, e.name) }
                         }
                     }
-                    putInPlace(context, parent, part, e.name)
+                    if (!putInPlace(context, parent, part, e.name, inParent)) listings.remove(parent.uri.toString())
                 } catch (t: Throwable) {
                     runCatching { part.delete() }
                     throw t
@@ -222,16 +229,17 @@ object Archives {
     }
 
     /** Moves a finished temporary file over [name]. The old file is moved aside first and only deleted once the new one is in place. */
-    private fun putInPlace(context: Context, parent: DocumentFile, part: DocumentFile, name: String) {
-        val old = parent.findFile(name)
+    /** Moves the finished [part] to [name]. [inParent] is the folder's listing, kept up to date; false if it can no longer be trusted. */
+    private fun putInPlace(context: Context, parent: DocumentFile, part: DocumentFile, name: String, inParent: HashMap<String, DocumentFile>): Boolean {
+        val old = inParent[name]
         if (old == null) {
-            if (part.renameTo(name)) return
-            copyInto(context, parent, part, name); return
+            if (part.renameTo(name)) { inParent[name] = part; return true }
+            copyInto(context, parent, part, name); return false
         }
         val asideName = "$name.packrat-old"
-        parent.findFile(asideName)?.delete()
+        inParent.remove(asideName)?.delete()
         if (old.renameTo(asideName)) {
-            if (part.renameTo(name)) { old.delete(); return }
+            if (part.renameTo(name)) { old.delete(); inParent[name] = part; return true }
             // Could not move the new file in: put the old one back as it was.
             old.renameTo(name)
             throw ArchiveError("Couldn't replace $name, so the existing file was kept")
@@ -239,6 +247,7 @@ object Archives {
         // This folder can't rename files: the new copy is complete, so only now replace the old one.
         old.delete()
         copyInto(context, parent, part, name)
+        return false
     }
 
     private fun copyInto(context: Context, parent: DocumentFile, part: DocumentFile, name: String) {

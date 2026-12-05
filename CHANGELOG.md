@@ -1,5 +1,11 @@
 # Packrat changelog
 
+## v0.7.6
+
+- Extracting and making archives keep going while you use other apps, with a progress notification. Before, Android paused them soon after you switched away
+- Extracting archives with many files is far faster: Packrat looked through the whole folder again for every file, so 5,000 small files took about half an hour
+- A recent archive that was deleted, moved or only shared with Packrat once now says so in plain words and leaves the list, instead of showing a technical "has no access to content://" error
+
 ## v0.7.5
 
 - Archives bigger than 8 GB now open, test and extract. Instead of a size limit, Packrat checks there is room on the phone before and during extracting (and keeps 512 MB spare), and stops if a file expands far more than any real file would

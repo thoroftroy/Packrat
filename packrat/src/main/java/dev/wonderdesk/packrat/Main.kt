@@ -60,6 +60,11 @@ private fun Context.addRecent(r: Recent) {
     prefs("packrat").edit().putString("recent", JSONArray(list.map { JSONObject().put("uri", it.uri).put("name", it.name).put("at", it.at) }).toString()).apply()
 }
 
+private fun Context.removeRecent(uri: String) {
+    val list = recents().filter { it.uri != uri }
+    prefs("packrat").edit().putString("recent", JSONArray(list.map { JSONObject().put("uri", it.uri).put("name", it.name).put("at", it.at) }).toString()).apply()
+}
+
 class Opened(val uri: Uri, val name: String, val format: Format, val entries: List<Entry>, val bytes: Long)
 
 @Composable
@@ -71,7 +76,8 @@ fun PackratApp() {
     var creating by rememberSaveable { mutableStateOf(false) }
     val toast = remember { mutableStateOf<(String) -> Unit>({}) }
     var askPassword by remember { mutableStateOf<Pair<Uri, Boolean>?>(null) }
-    fun open(uri: Uri) {
+    var recentsShown by remember { mutableIntStateOf(0) }
+    fun open(uri: Uri, recent: Recent? = null) {
         loading = context.displayName(uri)
         scope.launch {
             val r = withContext(Dispatchers.IO) {
@@ -85,7 +91,17 @@ fun PackratApp() {
             }
             loading = null
             r.onSuccess { opened = it; runCatching { context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }; context.addRecent(Recent(uri.toString(), it.name, System.currentTimeMillis())) }
-                .onFailure { e -> if (e is PasswordNeeded) askPassword = uri to e.wrong else toast.value(e.message ?: "Couldn't open that archive") }
+                .onFailure { e ->
+                    when {
+                        e is PasswordNeeded -> askPassword = uri to e.wrong
+                        // A recent archive that is gone, or was only shared with Packrat for one visit: say so plainly and drop it from the list.
+                        recent != null && (e is SecurityException || e is java.io.FileNotFoundException || e is IllegalArgumentException || e is NullPointerException) -> {
+                            context.removeRecent(recent.uri); recentsShown++
+                            toast.value("${recent.name} can't be opened any more. It was moved or deleted, or it was only shared with Packrat once. Open it again to get it back here.")
+                        }
+                        else -> toast.value(e.message ?: "Couldn't open that archive")
+                    }
+                }
         }
     }
     askPassword?.let { (u, wrong) ->
@@ -128,17 +144,17 @@ fun PackratApp() {
         }) {
             toast.value = LocalToast.current
             Home(onOpen = { picker.launch(arrayOf("application/zip", "application/x-tar", "application/gzip", "application/java-archive", "application/vnd.android.package-archive", "application/octet-stream", "*/*")) },
-                onCreate = { creating = true }, onRecent = { open(Uri.parse(it.uri)) })
+                onCreate = { creating = true }, onRecent = { open(Uri.parse(it.uri), it) }, refresh = recentsShown)
             loading?.let { n -> WonderDialog(onDismissRequest = {}, title = { Text("Opening $n") }, text = { AquaProgress(null, Modifier.fillMaxWidth()) }, confirmButton = {}) }
         }
     }
 }
 
 @Composable
-private fun Home(onOpen: () -> Unit, onCreate: () -> Unit, onRecent: (Recent) -> Unit) {
+private fun Home(onOpen: () -> Unit, onCreate: () -> Unit, onRecent: (Recent) -> Unit, refresh: Int = 0) {
     val context = LocalContext.current
     val p = wonderPalette()
-    var recents by remember { mutableStateOf(context.recents()) }
+    var recents by remember(refresh) { mutableStateOf(context.recents()) }
     Page {
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             BigAction("Open archive", "Browse and extract", WonderIcons.Unarchive, Color(0xFFE67E22), Modifier.weight(1f), onOpen)
@@ -233,7 +249,10 @@ private fun ArchiveScreen(a: Opened, onClose: () -> Unit) {
                     val existed = only != null || root.findFile(folderName)?.isDirectory == true
                     val target = if (only == null) (root.findFile(folderName)?.takeIf { it.isDirectory } ?: root.createDirectory(folderName) ?: root) else root
                     try {
-                        Archives.extract(context, a.uri, a.format, a.name, target, only) { n, path -> scope.launch { progress = "Extracting $n · ${path.substringAfterLast('/')}"; outCount = n } } to tree
+                        // Keeps going while you use other apps (Android would otherwise pause it).
+                        WonderBusy.run(context.applicationContext, "Extracting ${a.name}") {
+                            Archives.extract(context, a.uri, a.format, a.name, target, only) { n, path -> WonderBusy.update(context.applicationContext, "$n files"); scope.launch { progress = "Extracting $n · ${path.substringAfterLast('/')}"; outCount = n } } to tree
+                        }
                     } catch (t: Throwable) {
                         // Don't leave behind an empty folder made just for this extract.
                         if (!existed && target != root && target.listFiles().isEmpty()) target.delete()
@@ -371,7 +390,7 @@ private fun CreateScreen(onClose: () -> Unit) {
         if (out == null) return@rememberLauncherForActivityResult
         progress = "Packing…"
         scope.launch {
-            val r = withContext(Dispatchers.IO) { runCatching { Archives.createAs(context, sources.toList(), out, Archives.Spec(kind, if (kind == "zip") listOf(0, 1, 6, 9)[level] else listOf(1, 1, 6, 9)[level], if (kind == "zip") password else "")) { n, path -> SceneFeed.beat(); scope.launch { progress = "Packing $n · ${path.substringAfterLast('/')}" } } } }
+            val r = withContext(Dispatchers.IO) { runCatching { WonderBusy.run(context.applicationContext, "Making ${context.displayName(out)}") { Archives.createAs(context, sources.toList(), out, Archives.Spec(kind, if (kind == "zip") listOf(0, 1, 6, 9)[level] else listOf(1, 1, 6, 9)[level], if (kind == "zip") password else "")) { n, path -> SceneFeed.beat(); WonderBusy.update(context.applicationContext, "$n files packed"); scope.launch { progress = "Packing $n · ${path.substringAfterLast('/')}" } } } } }
             progress = null
             r.onSuccess { toastRef.value("Archive saved"); context.addRecent(Recent(out.toString(), context.displayName(out), System.currentTimeMillis())); onClose() }
                 .onFailure { android.util.Log.e("PackratCreate", "create failed", it); toastRef.value(it.message ?: "Couldn't create the archive") }
