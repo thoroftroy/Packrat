@@ -151,7 +151,7 @@ object Archives {
     fun test(context: Context, uri: Uri, format: Format, name: String, onProgress: (Int) -> Unit): Int {
         var n = 0
         val b = ByteArray(65536)
-        context.contentResolver.openInputStream(uri)!!.use { walk(it, format, name) { _, s -> while (s.read(b) >= 0) {}; n++; if (n % 50 == 0) onProgress(n) } }
+        context.contentResolver.openInputStream(uri)!!.use { walk(it, format, name) { _, s -> while (s.read(b) >= 0) {}; n++; if (n % 10 == 0) onProgress(n) } }
         return n
     }
 

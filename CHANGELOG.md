@@ -1,5 +1,9 @@
 # Packrat changelog
 
+## v0.7.9
+
+- **Waiting screens say what is happening**: extracting and testing show the file they are on, how many there are, a bar, and the time left. Opening a file inside an archive and making an archive name what they are working on
+
 ## v0.7.8
 
 - Double-tap a word in any text box to select it, like everywhere else on the phone. Before, a double tap only moved the cursor

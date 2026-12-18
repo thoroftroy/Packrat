@@ -145,7 +145,7 @@ fun PackratApp() {
             toast.value = LocalToast.current
             Home(onOpen = { picker.launch(arrayOf("application/zip", "application/x-tar", "application/gzip", "application/java-archive", "application/vnd.android.package-archive", "application/octet-stream", "*/*")) },
                 onCreate = { creating = true }, onRecent = { open(Uri.parse(it.uri), it) }, refresh = recentsShown)
-            loading?.let { n -> WonderDialog(onDismissRequest = {}, title = { Text("Opening $n") }, text = { AquaProgress(null, Modifier.fillMaxWidth()) }, confirmButton = {}) }
+            loading?.let { n -> WorkDialog("Opening $n", "Reading the list of files inside") }
         }
     }
 }
@@ -206,6 +206,7 @@ private fun ArchiveScreen(a: Opened, onClose: () -> Unit) {
     var dir by rememberSaveable { mutableStateOf("") }
     var selected by remember { mutableStateOf(setOf<String>()) }
     var progress by remember { mutableStateOf<String?>(null) }
+    var part by remember { mutableStateOf<Float?>(null) }
     var done by remember { mutableStateOf<Pair<Int, Uri>?>(null) }
     var info by remember { mutableStateOf(false) }
     // Unpacking: a box for each thing in the archive (up to 14) and a stack that builds up as the files come out; then a burst.
@@ -240,7 +241,8 @@ private fun ArchiveScreen(a: Opened, onClose: () -> Unit) {
         runCatching { context.contentResolver.takePersistableUriPermission(tree, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION) }
         context.prefs("packrat").edit().putString("lastDest", tree.toString()).apply()
         val only = pendingOnly
-        progress = "Extracting…"
+        val count = a.entries.count { e -> !e.dir && (only == null || only.any { e.path == it || e.path.startsWith("$it/") }) }
+        progress = "Extracting ${a.name} · Looking at what is in the folder you chose"; part = null
         scope.launch {
             val r = withContext(Dispatchers.IO) {
                 runCatching {
@@ -251,7 +253,7 @@ private fun ArchiveScreen(a: Opened, onClose: () -> Unit) {
                     try {
                         // Keeps going while you use other apps (Android would otherwise pause it).
                         WonderBusy.run(context.applicationContext, "Extracting ${a.name}") {
-                            Archives.extract(context, a.uri, a.format, a.name, target, only) { n, path -> WonderBusy.update(context.applicationContext, "$n files"); scope.launch { progress = "Extracting $n · ${path.substringAfterLast('/')}"; outCount = n } } to tree
+                            Archives.extract(context, a.uri, a.format, a.name, target, only) { n, path -> WonderBusy.update(context.applicationContext, "$n files"); scope.launch { progress = "Extracting ${a.name} · File $n" + (if (n <= count) " of $count" else "") + ": ${path.substringAfterLast('/')}"; part = if (n <= count) n.toFloat() / count else null; outCount = n } } to tree
                         }
                     } catch (t: Throwable) {
                         // Don't leave behind an empty folder made just for this extract.
@@ -265,7 +267,7 @@ private fun ArchiveScreen(a: Opened, onClose: () -> Unit) {
         }
     }
     fun preview(e: Entry) {
-        progress = "Opening ${e.name}…"
+        progress = "Opening ${e.name} · Unpacking ${formatBytes(e.size)} to look at it"; part = null
         scope.launch {
             val f = withContext(Dispatchers.IO) {
                 runCatching {
@@ -293,9 +295,9 @@ private fun ArchiveScreen(a: Opened, onClose: () -> Unit) {
         },
         menu = listOf(
             WonderMenuItem("Test archive", WonderIcons.Verified) {
-                progress = "Testing…"
+                progress = "Testing ${a.name} · Reading every file inside"; part = null
                 scope.launch {
-                    val r = withContext(Dispatchers.IO) { runCatching { Archives.test(context, a.uri, a.format, a.name) { n -> scope.launch { progress = "Testing… $n files read" } } } }
+                    val r = withContext(Dispatchers.IO) { runCatching { Archives.test(context, a.uri, a.format, a.name) { n -> scope.launch { progress = "Testing ${a.name} · Read $n of ${a.entries.size} without errors"; part = n.toFloat() / a.entries.size.coerceAtLeast(1) } } } }
                     progress = null
                     toastRef.value(r.fold({ "All $it entries read without errors" }, { "Problem found: ${it.message}" }))
                 }
@@ -338,9 +340,7 @@ private fun ArchiveScreen(a: Opened, onClose: () -> Unit) {
             }
         }
     }
-    progress?.let { msg -> WonderDialog(onDismissRequest = {}, title = { Text(msg.substringBefore(" ·")) }, text = {
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) { AquaProgress(null, Modifier.fillMaxWidth()); if (msg.contains("·")) Text(msg.substringAfter("· "), style = MaterialTheme.typography.bodySmall, color = p.secondaryText, maxLines = 1, overflow = TextOverflow.Ellipsis) }
-    }, confirmButton = {}) }
+    progress?.let { msg -> WorkDialog(msg.substringBefore(" · "), msg.substringAfter(" · ", ""), part) }
     done?.let { (n, tree) ->
         WonderDialog(onDismissRequest = { done = null }, title = { Text("Extracted $n file${if (n == 1) "" else "s"}") }, text = { Text("Everything is in the folder you chose.") }, confirmButton = {
             val path = treeToPath(tree)
@@ -388,9 +388,9 @@ private fun CreateScreen(onClose: () -> Unit) {
     val folder = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { t -> t?.let { DocumentFile.fromTreeUri(context, it) }?.let { sources += it; if (name == "Archive") name = it.name ?: name } }
     val save = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { out ->
         if (out == null) return@rememberLauncherForActivityResult
-        progress = "Packing…"
+        progress = "Making ${context.displayName(out)} · Looking through the folders you added"
         scope.launch {
-            val r = withContext(Dispatchers.IO) { runCatching { WonderBusy.run(context.applicationContext, "Making ${context.displayName(out)}") { Archives.createAs(context, sources.toList(), out, Archives.Spec(kind, if (kind == "zip") listOf(0, 1, 6, 9)[level] else listOf(1, 1, 6, 9)[level], if (kind == "zip") password else "")) { n, path -> SceneFeed.beat(); WonderBusy.update(context.applicationContext, "$n files packed"); scope.launch { progress = "Packing $n · ${path.substringAfterLast('/')}" } } } } }
+            val r = withContext(Dispatchers.IO) { runCatching { WonderBusy.run(context.applicationContext, "Making ${context.displayName(out)}") { Archives.createAs(context, sources.toList(), out, Archives.Spec(kind, if (kind == "zip") listOf(0, 1, 6, 9)[level] else listOf(1, 1, 6, 9)[level], if (kind == "zip") password else "")) { n, path -> SceneFeed.beat(); WonderBusy.update(context.applicationContext, "$n files packed"); scope.launch { progress = "Making ${context.displayName(out)} · File $n: ${path.substringAfterLast('/')}" } } } } }
             progress = null
             r.onSuccess { toastRef.value("Archive saved"); context.addRecent(Recent(out.toString(), context.displayName(out), System.currentTimeMillis())); onClose() }
                 .onFailure { android.util.Log.e("PackratCreate", "create failed", it); toastRef.value(it.message ?: "Couldn't create the archive") }
@@ -432,5 +432,5 @@ private fun CreateScreen(onClose: () -> Unit) {
             WButton("Create ${kinds0(kind)}", { save.launch(name.removeSuffix(".zip").removeSuffix(".7z").removeSuffix(".tar.gz").removeSuffix(".tar.xz").removeSuffix(".tar") + Archives.Spec(kind, 0).ext) }, Modifier.fillMaxWidth(), icon = WonderIcons.Archive, kind = ButtonKind.Primary, enabled = sources.isNotEmpty())
         }
     }
-    progress?.let { msg -> WonderDialog(onDismissRequest = {}, title = { Text(msg.substringBefore(" ·")) }, text = { AquaProgress(null, Modifier.fillMaxWidth()) }, confirmButton = {}) }
+    progress?.let { msg -> WorkDialog(msg.substringBefore(" · "), msg.substringAfter(" · ", "")) }
 }
